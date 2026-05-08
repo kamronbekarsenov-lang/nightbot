@@ -114,17 +114,25 @@ def parse_ids(value: str | None) -> list[int]:
     return ids
 
 
-TOKEN = require_env("BOT_TOKEN")
-ADMIN_ID = int(require_env("ADMIN_ID"))
+STARTUP_ISSUES: list[str] = []
+TOKEN = os.getenv("BOT_TOKEN", "").strip()
+ADMIN_ID_RAW = os.getenv("ADMIN_ID", "").strip()
 ENV_CHANNEL_IDS = parse_ids(os.getenv("CHANNEL_IDS") or os.getenv("CHANNEL_ID"))
+
+if not TOKEN:
+    STARTUP_ISSUES.append("BOT_TOKEN is missing")
+if not ADMIN_ID_RAW or not ADMIN_ID_RAW.isdigit():
+    STARTUP_ISSUES.append("ADMIN_ID is missing or invalid")
 if not ENV_CHANNEL_IDS:
-    raise RuntimeError("Задай CHANNEL_ID или CHANNEL_IDS")
-MAIN_CHANNEL_ID = ENV_CHANNEL_IDS[0]
+    STARTUP_ISSUES.append("CHANNEL_ID or CHANNEL_IDS is missing")
+
+ADMIN_ID = int(ADMIN_ID_RAW) if ADMIN_ID_RAW.isdigit() else 0
+MAIN_CHANNEL_ID = ENV_CHANNEL_IDS[0] if ENV_CHANNEL_IDS else 0
 
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
 
-bot = Bot(token=TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+bot = Bot(token=TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML)) if TOKEN else None
 dp = Dispatcher()
 pending: dict[int, dict] = {}
 
@@ -139,6 +147,16 @@ def default_contest_draft() -> dict:
         "participants_limit": 0,
         "button_text": "🎉 Участвовать",
     }
+
+
+def bot_is_ready() -> bool:
+    return bot is not None and not STARTUP_ISSUES and MAIN_CHANNEL_ID != 0 and ADMIN_ID != 0
+
+
+def ensure_bot_ready() -> None:
+    if not bot_is_ready():
+        issues = ", ".join(STARTUP_ISSUES) if STARTUP_ISSUES else "bot is not configured"
+        raise RuntimeError(f"Bot is not ready: {issues}")
 
 
 async def init_db() -> None:
@@ -751,6 +769,7 @@ async def reset_warnings(chat_id: int, user_id: int) -> None:
 
 
 async def restrict_user(chat_id: int, user_id: int, seconds: int) -> None:
+    ensure_bot_ready()
     await bot.restrict_chat_member(
         chat_id,
         user_id,
@@ -839,6 +858,7 @@ async def get_participants_count(giveaway_id: int) -> int:
 
 
 async def finish_giveaway(giveaway_id: int, winners_count: int) -> None:
+    ensure_bot_ready()
     async with aiosqlite.connect(DB_PATH) as db:
         cursor = await db.execute(
             """
@@ -867,6 +887,7 @@ async def finish_giveaway(giveaway_id: int, winners_count: int) -> None:
 
 
 async def refresh_giveaway_message(giveaway: tuple) -> None:
+    ensure_bot_ready()
     giveaway_id, message_id, end_time, winners_count, text, _photo_file_id, media_type, _participants_limit = giveaway
     participants_count = await get_participants_count(giveaway_id)
     caption = build_caption(text, winners_count, participants_count, end_time - int(time.time()))
@@ -898,6 +919,7 @@ async def refresh_giveaway_message(giveaway: tuple) -> None:
 
 
 async def create_giveaway(admin_id: int) -> None:
+    ensure_bot_ready()
     data = pending[admin_id]
     duration = data["duration"]
     winners_count = data["winners_count"]
@@ -937,6 +959,7 @@ async def create_giveaway(admin_id: int) -> None:
 
 
 async def create_text_giveaway(text: str, duration: int, winners_count: int, participants_limit: int = 0) -> int:
+    ensure_bot_ready()
     if await get_active_giveaway():
         raise RuntimeError("Сейчас уже идёт активный розыгрыш.")
 
@@ -969,6 +992,7 @@ async def create_text_giveaway(text: str, duration: int, winners_count: int, par
 
 
 async def is_subscribed(user_id: int) -> bool:
+    ensure_bot_ready()
     for channel_id, _title in await get_required_channels():
         try:
             member = await bot.get_chat_member(channel_id, user_id)
@@ -1849,11 +1873,26 @@ async def api_state_handler(request: web.Request) -> web.Response:
     channels = await get_required_channels()
     return web.json_response(
         {
+            "ok": True,
+            "bot_ready": bot_is_ready(),
+            "startup_issues": STARTUP_ISSUES,
             "giveaway": await get_active_giveaway_state(),
             "settings": settings,
             "channels": [{"id": channel_id, "title": title} for channel_id, title in channels],
             "filters": await get_forbidden_phrases(),
             "chat_id": chat_id,
+        }
+    )
+
+
+async def health_handler(_request: web.Request) -> web.Response:
+    return web.json_response(
+        {
+            "ok": True,
+            "bot_ready": bot_is_ready(),
+            "startup_issues": STARTUP_ISSUES,
+            "public_url": PUBLIC_URL,
+            "port": PORT,
         }
     )
 
@@ -1900,6 +1939,8 @@ async def apply_control_action(data: dict) -> dict:
 async def api_action_handler(request: web.Request) -> web.Response:
     if not check_control_key(request):
         return web.json_response({"ok": False, "error": "forbidden"}, status=403)
+    if not bot_is_ready():
+        return web.json_response({"ok": False, "error": f"bot is not ready: {', '.join(STARTUP_ISSUES)}"}, status=503)
     try:
         data = await request.json()
         result = await apply_control_action(data)
@@ -1912,6 +1953,8 @@ async def start_web_server() -> web.AppRunner:
     app = web.Application()
     app.router.add_get("/", miniapp_handler_http)
     app.router.add_get("/miniapp/", miniapp_handler_http)
+    app.router.add_get("/health", health_handler)
+    app.router.add_get("/api/health", health_handler)
     app.router.add_get("/api/state", api_state_handler)
     app.router.add_post("/api/action", api_action_handler)
     runner = web.AppRunner(app)
@@ -1925,6 +1968,10 @@ async def start_web_server() -> web.AppRunner:
 async def main() -> None:
     await init_db()
     await start_web_server()
+    if not bot_is_ready():
+        logging.error("Bot startup blocked: %s", ", ".join(STARTUP_ISSUES))
+        await asyncio.Event().wait()
+        return
     asyncio.create_task(giveaway_loop())
     await dp.start_polling(bot)
 
